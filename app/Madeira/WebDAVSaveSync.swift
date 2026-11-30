@@ -122,8 +122,27 @@ enum SaveSyncGames {
     static func key(for entry: LibraryEntry) -> String {
         if let id = entry.gogProductID, !id.isEmpty { return "gog:" + id }
         if let app = entry.epicAppName, !app.isEmpty { return "epic:" + app }
+        // Letters and digits only, so "Lussuria Academy" and "LussuriaAcademy" (or a colon or dash that one
+        // device's title has and the other's lacks) are the same game on both devices.
+        return "title:" + entry.title.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// The key the first builds used (words kept, spaces collapsed). Lists a device wrote under it are
+    /// still read, and their files are joined into the current key's list.
+    static func legacyKeys(for entry: LibraryEntry) -> [String] {
+        guard SaveSyncGames.key(for: entry).hasPrefix("title:") else { return [] }
         let words = entry.title.lowercased().split(whereSeparator: { $0.isWhitespace })
-        return "title:" + words.joined(separator: " ")
+        let old = "title:" + words.joined(separator: " ")
+        return old == key(for: entry) ? [] : [old]
+    }
+
+    /// Off when either the current key or a legacy one was switched off.
+    static func enabled(_ entry: LibraryEntry) -> Bool {
+        ([key(for: entry)] + legacyKeys(for: entry)).allSatisfy { enabled($0) }
+    }
+
+    static func setEnabled(_ on: Bool, entry: LibraryEntry) {
+        for k in [key(for: entry)] + legacyKeys(for: entry) { setEnabled(on, key: k) }
     }
 
     /// Steam games keep Steam Cloud, and a Steam launch through Madeira Dock never runs this.
@@ -446,6 +465,8 @@ private enum SaveSyncKeychain {
     private struct GameScope {
         var key: String
         var title: String
+        /// Older keys for the same game: their lists are joined into `key`'s.
+        var aliases: [String] = []
     }
 
     private func scanNow() async -> (files: [String: SaveSyncEntry], tooLarge: Int) {
@@ -467,17 +488,17 @@ private enum SaveSyncKeychain {
     func beforeLaunch(_ entry: LibraryEntry) async {
         guard enabled, SaveSyncGames.isSynced(entry) else { return }
         let key = SaveSyncGames.key(for: entry)
-        guard SaveSyncGames.enabled(key) else { running = nil; return }
+        guard SaveSyncGames.enabled(entry) else { running = nil; return }
         let scan = await scanNow()
         running = (key, SaveSyncLocal.shas(scan.files))
-        await perform("before launch", game: GameScope(key: key, title: entry.title))
+        await perform("before launch", game: GameScope(key: key, title: entry.title, aliases: SaveSyncGames.legacyKeys(for: entry)))
     }
 
     /// The game has ended: whatever changed in the save folders is this game's. Remember that, then send it.
     func afterSession(_ entry: LibraryEntry) async {
         guard enabled, SaveSyncGames.isSynced(entry) else { return }
         let key = SaveSyncGames.key(for: entry)
-        guard SaveSyncGames.enabled(key), let before = running?.before, running?.key == key else { return }
+        guard SaveSyncGames.enabled(entry), let before = running?.before, running?.key == key else { return }
         running = nil
         let scan = await scanNow()
         let after = SaveSyncLocal.shas(scan.files)
@@ -498,7 +519,7 @@ private enum SaveSyncKeychain {
             saveState()   // kept even when the server cannot be reached below
             log("\(entry.title): \(changed.count) files changed in the session, \(found.count) tracked with the ones beside them")
         }
-        await perform("after session", game: GameScope(key: key, title: entry.title))
+        await perform("after session", game: GameScope(key: key, title: entry.title, aliases: SaveSyncGames.legacyKeys(for: entry)))
     }
 
     private func perform(_ reason: String, game: GameScope?) async {
@@ -541,8 +562,12 @@ private enum SaveSyncKeychain {
             var scope = Set<String>()
             var listsChanged = false
             for key in keys {
-                let joined = Set(state.games[key] ?? []).union(newGames[key]?.files ?? [])
-                    .filter { SaveSyncLocal.safeURL(drive: drive, key: $0) != nil }
+                var joined = Set<String>()
+                for k in [key] + (game?.key == key ? game?.aliases ?? [] : []) {
+                    joined.formUnion(state.games[k] ?? [])
+                    joined.formUnion(newGames[k]?.files ?? [])
+                }
+                joined = joined.filter { SaveSyncLocal.safeURL(drive: drive, key: $0) != nil }
                 guard !joined.isEmpty else { continue }
                 state.games[key] = joined.sorted()
                 if Set(newGames[key]?.files ?? []) != joined {
@@ -671,7 +696,7 @@ struct SaveSyncGameSection: View {
 
     init(entry: LibraryEntry) {
         self.entry = entry
-        _on = State(initialValue: SaveSyncGames.enabled(SaveSyncGames.key(for: entry)))
+        _on = State(initialValue: SaveSyncGames.enabled(entry))
     }
 
     var body: some View {
@@ -679,7 +704,7 @@ struct SaveSyncGameSection: View {
         Section {
             Toggle("Sync this game's saves", isOn: Binding(
                 get: { on },
-                set: { on = $0; SaveSyncGames.setEnabled($0, key: key) }))
+                set: { on = $0; SaveSyncGames.setEnabled($0, entry: entry) }))
                 .disabled(!sync.enabled)
         } header: {
             Text("Save sync")
